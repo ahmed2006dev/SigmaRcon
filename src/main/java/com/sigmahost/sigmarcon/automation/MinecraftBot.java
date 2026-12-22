@@ -1,0 +1,377 @@
+package com.sigmahost.sigmarcon.automation;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.UUID;
+import java.util.zip.DataFormatException;
+import java.util.zip.Inflater;
+
+/**
+ * A tiny real Minecraft: Java Edition client. It opens a genuine connection to a server
+ * (handshake -> login -> configuration -> play), stays for a few seconds and leaves.
+ * Hosts that put servers to sleep see an ordinary player connecting, so this both
+ * wakes a sleeping server and keeps an awake one from falling asleep.
+ *
+ * No Bukkit / Paper API in here on purpose: it is plain java.net so it can be tested alone
+ * and reused by the Fabric / Forge / NeoForge / Quilt builds unchanged.
+ */
+public final class MinecraftBot {
+
+    /** Outcome of one visit. */
+    public static final class Result {
+        public boolean connected;
+        public String stage = "none";   // none | status | login | encryption | configuration | play | kicked
+        public String reply = "";       // the kick / disconnect text, when the server sent one
+        public String botName = "";
+        public int protocol;
+        public long millis;
+        public String error = "";
+
+        public boolean ok() { return connected && error.isEmpty(); }
+    }
+
+    private static final SecureRandom RNG = new SecureRandom();
+    private static final String NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    private final String host;
+    private final int port;
+    private final String botName;
+    private final int stayMillis;
+    private final int fallbackProtocol;
+
+    private MinecraftBot(String host, int port, String botName, int stayMillis, int fallbackProtocol) {
+        this.host = host;
+        this.port = port;
+        this.botName = botName;
+        this.stayMillis = Math.max(1000, Math.min(stayMillis, 20_000));   // keep-alives start at ~15 s: never stay longer
+        this.fallbackProtocol = fallbackProtocol;
+    }
+
+    /** A fresh random player name (max 16 chars) such as {@code Sg4kF9aQx2}. */
+    public static String newName(String prefix) {
+        String p = prefix == null || prefix.isBlank() ? "Sg" : prefix.replaceAll("[^A-Za-z0-9_]", "");
+        if (p.length() > 8) p = p.substring(0, 8);
+        return p + randomChars(Math.max(3, 14 - p.length()));
+    }
+
+    /** Visits {@code host:port} as {@code botName}. Never throws: everything ends up in the Result. */
+    public static Result visit(String host, int port, String botName, int stayMillis, int fallbackProtocol) {
+        return new MinecraftBot(host, port, botName, stayMillis, fallbackProtocol).run();
+    }
+
+    // ------------------------------------------------------------------ session
+
+    private boolean compression;
+    private int threshold = -1;
+
+    private Result run() {
+        Result r = new Result();
+        long t0 = System.currentTimeMillis();
+        int protocol = fallbackProtocol > 0 ? fallbackProtocol : 767;
+        try {
+            int p = askProtocol();                       // use the server's own protocol number so the login format matches
+            if (p > 0) { protocol = p; r.stage = "status"; }
+        } catch (IOException ignored) {
+            // the status ping is optional: carry on with the fallback
+        }
+        r.protocol = protocol;
+        r.botName = botName;
+        try (Socket s = open()) {
+            r.connected = true;
+            InputStream in = s.getInputStream();
+            OutputStream out = s.getOutputStream();
+            compression = false;
+            threshold = -1;
+            send(out, packet(0x00, handshake(protocol, 2)));
+            send(out, packet(0x00, loginStart(protocol, r.botName)));
+            r.stage = "login";
+            s.setSoTimeout(3000);
+            long deadline = System.currentTimeMillis() + stayMillis;
+            boolean configuration = false;
+            while (System.currentTimeMillis() < deadline) {
+                s.setSoTimeout((int) Math.max(300, Math.min(3000, deadline - System.currentTimeMillis())));
+                Frame f;
+                try {
+                    f = readFrame(in);
+                } catch (java.net.SocketTimeoutException quiet) {
+                    continue;                           // nothing to read right now: just keep the connection open
+                }
+                if (f == null) break;                   // the server closed the connection
+                if (f.data == null) continue;           // a big play packet we do not need to look into
+                DataInputStream d = new DataInputStream(new ByteArrayInputStream(f.data));
+                if (!configuration && !r.stage.equals("play")) {
+                    switch (f.id) {
+                        case 0x00 -> {                  // Disconnect (login)
+                            r.stage = "kicked";
+                            r.reply = chatText(readString(d));
+                            return finish(r, t0);
+                        }
+                        case 0x01 -> r.stage = "encryption";     // online-mode server: the connection counts, we cannot go further
+                        case 0x03 -> { compression = true; threshold = readVarInt(d); }
+                        case 0x02 -> {                  // Login Success
+                            if (protocol >= 764) {
+                                send(out, packet(0x03, new byte[0]));   // Login Acknowledged
+                                configuration = true;
+                                r.stage = "configuration";
+                            } else {
+                                r.stage = "play";
+                            }
+                        }
+                        default -> { }
+                    }
+                } else if (configuration) {
+                    switch (f.id) {
+                        case 0x02 -> {                  // Disconnect (configuration)
+                            r.stage = "kicked";
+                            r.reply = "";
+                            return finish(r, t0);
+                        }
+                        case 0x03 -> {                  // Finish Configuration
+                            send(out, packet(0x03, new byte[0]));
+                            configuration = false;
+                            r.stage = "play";
+                        }
+                        case 0x04 -> {                  // Keep Alive (configuration): echo the id back
+                            long id = d.readLong();
+                            ByteArrayOutputStream b = new ByteArrayOutputStream();
+                            new DataOutputStream(b).writeLong(id);
+                            send(out, packet(0x04, b.toByteArray()));
+                        }
+                        default -> { }
+                    }
+                }
+            }
+        } catch (IOException e) {
+            if (!r.connected) r.error = "could not connect: " + e.getMessage();
+            // a reset after we were connected is just the server dropping the bot
+        }
+        return finish(r, t0);
+    }
+
+    private static Result finish(Result r, long t0) {
+        r.millis = System.currentTimeMillis() - t0;
+        return r;
+    }
+
+    private Socket open() throws IOException {
+        Socket s = new Socket();
+        s.setTcpNoDelay(true);
+        s.connect(new InetSocketAddress(host, port), 7000);
+        return s;
+    }
+
+    /** Status ping: returns the server's protocol number, or 0 when unknown. */
+    private int askProtocol() throws IOException {
+        try (Socket s = open()) {
+            s.setSoTimeout(4000);
+            OutputStream out = s.getOutputStream();
+            send(out, packet(0x00, handshake(767, 1)));
+            send(out, packet(0x00, new byte[0]));
+            compression = false;
+            Frame f = readFrame(s.getInputStream());
+            if (f == null || f.data == null || f.id != 0x00) return 0;
+            String json = readString(new DataInputStream(new ByteArrayInputStream(f.data)));
+            int i = json.indexOf("\"protocol\"");
+            if (i < 0) return 0;
+            int c = json.indexOf(':', i), e = c + 1;
+            while (e < json.length() && (Character.isWhitespace(json.charAt(e)))) e++;
+            int st = e;
+            while (e < json.length() && Character.isDigit(json.charAt(e))) e++;
+            return st == e ? 0 : Integer.parseInt(json.substring(st, e));
+        }
+    }
+
+    // ------------------------------------------------------------------ packets
+
+    private byte[] handshake(int protocol, int next) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        DataOutputStream d = new DataOutputStream(b);
+        writeVarInt(d, protocol);
+        writeString(d, host);
+        d.writeShort(port);
+        writeVarInt(d, next);
+        return b.toByteArray();
+    }
+
+    /** The Login Start layout changed several times between 1.8 and 1.20.2. */
+    private static byte[] loginStart(int protocol, String name) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        DataOutputStream d = new DataOutputStream(b);
+        writeString(d, name);
+        UUID id = new UUID(RNG.nextLong(), RNG.nextLong());
+        if (protocol >= 764) {                 // 1.20.2+: name + uuid
+            d.writeLong(id.getMostSignificantBits());
+            d.writeLong(id.getLeastSignificantBits());
+        } else if (protocol >= 761) {          // 1.19.3 - 1.20.1: name + optional uuid
+            d.writeBoolean(true);
+            d.writeLong(id.getMostSignificantBits());
+            d.writeLong(id.getLeastSignificantBits());
+        } else if (protocol >= 759) {          // 1.19 - 1.19.2: name + (no signature) + optional uuid
+            d.writeBoolean(false);
+            d.writeBoolean(true);
+            d.writeLong(id.getMostSignificantBits());
+            d.writeLong(id.getLeastSignificantBits());
+        }                                      // older: just the name
+        return b.toByteArray();
+    }
+
+    /** Wraps a payload as [length][id][payload], with the compression framing once the server asked for it. */
+    private byte[] packet(int id, byte[] payload) throws IOException {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        DataOutputStream bd = new DataOutputStream(body);
+        writeVarInt(bd, id);
+        bd.write(payload);
+        byte[] inner = body.toByteArray();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        DataOutputStream od = new DataOutputStream(out);
+        if (compression && threshold >= 0) {
+            // we only ever send tiny packets: below the threshold they go uncompressed with a 0 length marker
+            ByteArrayOutputStream withMarker = new ByteArrayOutputStream();
+            DataOutputStream wd = new DataOutputStream(withMarker);
+            writeVarInt(wd, 0);
+            wd.write(inner);
+            byte[] m = withMarker.toByteArray();
+            writeVarInt(od, m.length);
+            od.write(m);
+        } else {
+            writeVarInt(od, inner.length);
+            od.write(inner);
+        }
+        return out.toByteArray();
+    }
+
+    private static void send(OutputStream out, byte[] bytes) throws IOException {
+        out.write(bytes);
+        out.flush();
+    }
+
+    private static final class Frame {
+        int id;
+        byte[] data;      // payload after the id; null when the packet was skipped (too large to be interesting)
+    }
+
+    private Frame readFrame(InputStream in) throws IOException {
+        int length = readVarIntOrEof(in);
+        if (length < 0) return null;
+        if (length > 2_097_152) throw new IOException("packet too large");
+        byte[] raw = in.readNBytes(length);
+        if (raw.length < length) return null;
+        DataInputStream d = new DataInputStream(new ByteArrayInputStream(raw));
+        byte[] body = raw;
+        if (compression) {
+            int uncompressed = readVarInt(d);
+            int used = raw.length - d.available();
+            if (uncompressed > 0) {
+                if (uncompressed > 4_194_304) { Frame skip = new Frame(); skip.id = -1; return skip; }
+                body = inflate(raw, used, uncompressed);
+            } else {
+                body = java.util.Arrays.copyOfRange(raw, used, raw.length);
+            }
+        }
+        DataInputStream bd = new DataInputStream(new ByteArrayInputStream(body));
+        Frame f = new Frame();
+        f.id = readVarInt(bd);
+        int used = body.length - bd.available();
+        f.data = java.util.Arrays.copyOfRange(body, used, body.length);
+        return f;
+    }
+
+    private static byte[] inflate(byte[] src, int off, int expected) throws IOException {
+        Inflater inf = new Inflater();
+        try {
+            inf.setInput(src, off, src.length - off);
+            byte[] out = new byte[expected];
+            int n = 0;
+            while (n < expected && !inf.finished()) {
+                int got = inf.inflate(out, n, expected - n);
+                if (got == 0 && (inf.needsInput() || inf.needsDictionary())) break;
+                n += got;
+            }
+            return n == expected ? out : java.util.Arrays.copyOf(out, n);
+        } catch (DataFormatException e) {
+            throw new IOException("bad compressed packet");
+        } finally {
+            inf.end();
+        }
+    }
+
+    // ------------------------------------------------------------------ primitives
+
+    private static void writeVarInt(DataOutputStream d, int value) throws IOException {
+        while ((value & ~0x7F) != 0) {
+            d.writeByte((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        d.writeByte(value);
+    }
+
+    private static int readVarInt(DataInputStream d) throws IOException {
+        int value = 0, shift = 0;
+        while (true) {
+            int b = d.readUnsignedByte();
+            value |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return value;
+            shift += 7;
+            if (shift > 35) throw new IOException("VarInt too long");
+        }
+    }
+
+    /** VarInt straight from the socket; -1 at end of stream. */
+    private static int readVarIntOrEof(InputStream in) throws IOException {
+        int value = 0, shift = 0;
+        while (true) {
+            int b = in.read();
+            if (b < 0) return -1;
+            value |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return value;
+            shift += 7;
+            if (shift > 35) throw new IOException("VarInt too long");
+        }
+    }
+
+    private static void writeString(DataOutputStream d, String s) throws IOException {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        writeVarInt(d, b.length);
+        d.write(b);
+    }
+
+    private static String readString(DataInputStream d) throws IOException {
+        int n = readVarInt(d);
+        if (n < 0 || n > 65_536) throw new IOException("bad string");
+        byte[] b = new byte[n];
+        d.readFully(b);
+        return new String(b, StandardCharsets.UTF_8);
+    }
+
+    /** Flattens a JSON chat component to plain text without a JSON library (text / extra only). */
+    static String chatText(String json) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while ((i = json.indexOf("\"text\"", i)) >= 0) {
+            int c = json.indexOf(':', i);
+            int q1 = json.indexOf('"', c + 1);
+            if (c < 0 || q1 < 0) break;
+            int q2 = q1 + 1;
+            while (q2 < json.length() && !(json.charAt(q2) == '"' && json.charAt(q2 - 1) != '\\')) q2++;
+            sb.append(json, q1 + 1, Math.min(q2, json.length()));
+            i = q2;
+        }
+        String t = sb.length() == 0 ? json : sb.toString();
+        return t.replaceAll("\u00a7.", "").replace("\\n", " ").replace("\\\"", "\"").trim();
+    }
+
+    private static String randomChars(int n) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) sb.append(NAME_CHARS.charAt(RNG.nextInt(NAME_CHARS.length())));
+        return sb.toString();
+    }
+}

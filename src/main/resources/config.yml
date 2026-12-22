@@ -1,0 +1,43 @@
+# SigmaRCON Configuration
+
+server:
+  # How the SigmaRCON HTTP API is exposed:
+  #   shared    (default) - reuse the server's OWN Minecraft port. Works on any
+  #               hosting because no extra port/firewall/NAT is needed. The API
+  #               is served on exactly the port the server already listens on
+  #               (e.g. 25565) by sniffing HTTP directly on the connection.
+  #   dedicated - open a separate API port below (server.port). Use this only
+  #               if your host lets you open extra ports.
+  mode: shared
+  port: 6031
+  bind-address: "0.0.0.0"
+
+security:
+  # CHANGE THIS to a long random string before starting the server.
+  # Every request must send it as: Authorization: Bearer <api-token>
+  api-token: "CHANGE_ME_TO_A_LONG_RANDOM_STRING"
+  # Optional — restrict CORS to your own site. Leave empty to allow any origin
+  # (not recommended once api-token is set for real use).
+  allowed-origins:
+    - "https://yoursite.pages.dev"
+
+files:
+  root-directory: "."
+  max-upload-size-mb: 50
+
+# Dashboard gauges (Σ plugin connection method).
+gauges:
+  # Report host disk space over /api/memory. The JVM runs on the host drive, so
+  # "total" is the host disk (~1TB), NOT your server's real storage limit.
+  # Default off — enable only if you deliberately want the Σ disk gauge to show.
+  disk-enabled: false
+
+console:
+  stream-enabled: true
+
+chunklag:
+  check-interval-seconds: 10
+  warning-threshold-mspt: 50
+
+lastseen:
+  save-interval-seconds: 60

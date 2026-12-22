@@ -1,0 +1,32 @@
+# SigmaRCON automation: keep-awake bot, freeze-time and schedules.
+# Everything here can also be changed from the dashboard (Schedules tab) or with /sigma ...
+# Schedules themselves live in schedules.yml.
+
+# Time zone for daily / one-off schedules, e.g. Africa/Cairo. Empty = the server's own zone.
+timezone: ""
+
+# A real player connection a few minutes after the last player left, so hosts that put
+# empty servers to sleep never do. The countdown restarts whenever a real player joins or leaves.
+keepalive:
+  enabled: false
+  # The address PLAYERS use to join (so the host's own proxy sees the visit).
+  # Empty host = this machine (only useful on hosts that count local connections).
+  host: ""
+  port: 0                           # 0 = the server's own port
+  minutes-after-last-activity: 8    # YOU choose: visit this many minutes after the last player activity
+  stay-seconds: 8                   # how long the bot stays connected (1-20)
+  bot-name: "Sigma_Bot"             # the bot's player name (3-16 letters/digits/_). Whitelist it if you use a whitelist.
+  max-visits-in-a-row: 0            # 0 = keep going; N = stop after N visits with nobody joining
+
+# What the bot does a moment after it joins, before it leaves (done by the plugin on the bot's player).
+#   keepalive.actions.say: "hello"                  -> the bot says it in chat
+#   keepalive.actions.commands: ["say %bot% passed by"]   -> console commands (%bot% = the bot's name)
+#   keepalive.actions.break-block: {enabled, world, x, y, z}  -> breaks that block
+#   keepalive.actions.delay-seconds: 1              -> wait before acting (must be shorter than stay-seconds)
+
+# While NO real player is online the day/night cycle (and optionally the weather) is stopped,
+# so the world does not burn through days and rain. It resumes the moment someone joins.
+freeze-time:
+  enabled: false
+  freeze-weather: true
+  worlds: []                        # empty = every world
