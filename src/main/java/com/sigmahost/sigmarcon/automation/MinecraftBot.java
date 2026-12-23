@@ -286,7 +286,7 @@ public final class MinecraftBot {
         byte[] inner = body.toByteArray();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         DataOutputStream od = new DataOutputStream(out);
-        if (compression && threshold >= 0) {
+        if (compression && !inPlain && threshold >= 0) {   // inPlain: the server announced compression but talks plain frames both ways
             // we only ever send tiny packets: below the threshold they go uncompressed with a 0 length marker
             ByteArrayOutputStream withMarker = new ByteArrayOutputStream();
             DataOutputStream wd = new DataOutputStream(withMarker);
