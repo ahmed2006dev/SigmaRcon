@@ -337,7 +337,20 @@ public final class MinecraftBot {
     }
 
     private static byte[] inflate(byte[] src, int off, int expected) throws IOException {
-        Inflater inf = new Inflater();
+        try {
+            return inflateWith(new Inflater(false), src, off, expected);
+        } catch (DataFormatException first) {
+            try {
+                return inflateWith(new Inflater(true), src, off, expected);     // some proxies send a bare deflate stream
+            } catch (DataFormatException second) {
+                StringBuilder h = new StringBuilder();
+                for (int i = off; i < Math.min(src.length, off + 12); i++) h.append(String.format("%02x", src[i] & 0xff));
+                throw new IOException("bad compressed packet (len=" + src.length + " ulen=" + expected + " head=" + h + ")");
+            }
+        }
+    }
+
+    private static byte[] inflateWith(Inflater inf, byte[] src, int off, int expected) throws DataFormatException {
         try {
             inf.setInput(src, off, src.length - off);
             byte[] out = new byte[expected];
@@ -348,8 +361,6 @@ public final class MinecraftBot {
                 n += got;
             }
             return n == expected ? out : java.util.Arrays.copyOf(out, n);
-        } catch (DataFormatException e) {
-            throw new IOException("bad compressed packet");
         } finally {
             inf.end();
         }
