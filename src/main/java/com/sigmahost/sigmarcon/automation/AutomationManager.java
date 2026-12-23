@@ -181,10 +181,14 @@ public final class AutomationManager implements Listener {
         ConfigurationSection k = cfg("keepalive");
         String host = k.getString("host", "").trim();
         int port = k.getInt("port", 0);
-        if (host.isEmpty()) host = "127.0.0.1";
-        boolean local = host.equals("127.0.0.1") || host.equalsIgnoreCase("localhost");
+        if (host.isEmpty()) {
+            // the server may listen on one specific address only (server-ip), so "localhost" is not always right
+            String ip = Bukkit.getIp();
+            host = (ip == null || ip.isBlank() || ip.equals("0.0.0.0")) ? "127.0.0.1" : ip.trim();
+        }
+        boolean local = host.equals("127.0.0.1") || host.equalsIgnoreCase("localhost") || host.equals(Bukkit.getIp());
         // a public address is reached from outside, so the server's internal port is wrong there: 0 = default / SRV
-        if (port <= 0) port = local ? Math.max(Bukkit.getPort(), 25565) : 0;
+        if (port <= 0) port = local ? (Bukkit.getPort() > 0 ? Bukkit.getPort() : 25565) : 0;
         final String h = host;
         final int p = port;
         final int stay = Math.max(1, k.getInt("stay-seconds", 8)) * 1000;

@@ -173,7 +173,11 @@ public final class MinecraftBot {
                             new DataOutputStream(b).writeLong(id);
                             send(out, packet(0x04, b.toByteArray()));
                         }
-                        default -> { }
+                        default -> {
+                            // 1.20.5+: the server asks which data packs we already know and will not go on until we answer.
+                            // The packet id moves between versions, so recognise it by its content: ("minecraft","core",version)
+                            if (isKnownPacksRequest(f.data)) send(out, packet(0x07, new byte[]{0}));   // "I know none": it then sends everything
+                        }
                     }
                 }
             }
@@ -182,6 +186,19 @@ public final class MinecraftBot {
             // a reset after we were connected is just the server dropping the bot
         }
         return finish(r, t0);
+    }
+
+    private static boolean isKnownPacksRequest(byte[] data) {
+        try {
+            DataInputStream d = new DataInputStream(new ByteArrayInputStream(data));
+            int n = readVarInt(d);
+            if (n < 1 || n > 8) return false;
+            String ns = readString(d), id = readString(d), ver = readString(d);
+            return ns.equals("minecraft") && id.equals("core") && !ver.isEmpty() && ver.length() < 32 && d.available() >= 0
+                    && data.length < 400;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static Result finish(Result r, long t0) {
