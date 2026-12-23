@@ -99,6 +99,7 @@ public final class MinecraftBot {
     // ------------------------------------------------------------------ session
 
     private boolean compression;
+    private boolean inPlain;      // set when the server announced compression but still sends plain frames (seen on some hosts)
     private int threshold = -1;
 
     private Result run() {
@@ -118,6 +119,7 @@ public final class MinecraftBot {
             InputStream in = s.getInputStream();
             OutputStream out = s.getOutputStream();
             compression = false;
+            inPlain = false;
             threshold = -1;
             send(out, packet(0x00, handshake(protocol, 2)));
             send(out, packet(0x00, loginStart(protocol, r.botName)));
@@ -318,12 +320,18 @@ public final class MinecraftBot {
         if (raw.length < length) return null;
         DataInputStream d = new DataInputStream(new ByteArrayInputStream(raw));
         byte[] body = raw;
-        if (compression) {
+        if (compression && !inPlain) {
             int uncompressed = readVarInt(d);
             int used = raw.length - d.available();
             if (uncompressed > 0) {
                 if (uncompressed > 4_194_304) { Frame skip = new Frame(); skip.id = -1; return skip; }
-                body = inflate(raw, used, uncompressed);
+                try {
+                    body = inflate(raw, used, uncompressed);
+                } catch (IOException bad) {
+                    // not a compressed frame after all: read it as a plain one from now on
+                    inPlain = true;
+                    body = raw;
+                }
             } else {
                 body = java.util.Arrays.copyOfRange(raw, used, raw.length);
             }
