@@ -99,7 +99,7 @@ public final class MinecraftBot {
     // ------------------------------------------------------------------ session
 
     private boolean compression;
-    private boolean inPlain;      // set when the server announced compression but still sends plain frames (seen on some hosts)
+    private boolean inPlain;      // the last frame the server sent was plain although it announced compression (seen on some hosts); we answer in the same framing
     private int threshold = -1;
 
     private Result run() {
@@ -320,20 +320,22 @@ public final class MinecraftBot {
         if (raw.length < length) return null;
         DataInputStream d = new DataInputStream(new ByteArrayInputStream(raw));
         byte[] body = raw;
-        if (compression && !inPlain) {
+        if (compression) {
             int uncompressed = readVarInt(d);
             int used = raw.length - d.available();
             if (uncompressed > 0) {
                 if (uncompressed > 4_194_304) { Frame skip = new Frame(); skip.id = -1; return skip; }
                 try {
                     body = inflate(raw, used, uncompressed);
+                    inPlain = false;
                 } catch (IOException bad) {
-                    // not a compressed frame after all: read it as a plain one from now on
+                    // not a compressed frame after all: this one is plain (and what we send next should be plain too)
                     inPlain = true;
                     body = raw;
                 }
             } else {
                 body = java.util.Arrays.copyOfRange(raw, used, raw.length);
+                inPlain = false;
             }
         }
         DataInputStream bd = new DataInputStream(new ByteArrayInputStream(body));
@@ -368,7 +370,8 @@ public final class MinecraftBot {
                 if (got == 0 && (inf.needsInput() || inf.needsDictionary())) break;
                 n += got;
             }
-            return n == expected ? out : java.util.Arrays.copyOf(out, n);
+            if (n != expected) throw new DataFormatException("short");
+            return out;
         } finally {
             inf.end();
         }
