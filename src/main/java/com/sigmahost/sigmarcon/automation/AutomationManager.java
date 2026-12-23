@@ -176,7 +176,10 @@ public final class AutomationManager implements Listener {
     }
 
     /** Sends the bot now. {@code done} (may be null) receives the result on the async thread. */
-    public boolean runVisit(java.util.function.Consumer<MinecraftBot.Result> done) {
+    public boolean runVisit(java.util.function.Consumer<MinecraftBot.Result> done) { return runVisit(done, null); }
+
+    /** {@code joined} fires as soon as the bot is inside the game; {@code done} when it has left again. */
+    public boolean runVisit(java.util.function.Consumer<MinecraftBot.Result> done, java.util.function.Consumer<MinecraftBot.Result> joined) {
         if (!botRunning.compareAndSet(false, true)) return false;
         ConfigurationSection k = cfg("keepalive");
         String host = k.getString("host", "").trim();
@@ -195,7 +198,7 @@ public final class AutomationManager implements Listener {
         final String name = botName();
         botNames.add(name);                              // stays registered: the bot is never a "real" player
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-            MinecraftBot.Result r = MinecraftBot.visit(h, p, name, stay, 0);
+            MinecraftBot.Result r = MinecraftBot.visit(h, p, name, stay, 0, joined);
             lastVisit = System.currentTimeMillis();
             lastActivity = lastVisit;                       // restart the countdown
             consecutiveVisits++;

@@ -157,26 +157,34 @@ public final class AutomationHandler implements HttpHandler {
                 send(ex, 200, Map.of("ok", true, "enabled", s.enabled));
             }
             case "/keepalive/test" -> {
-                CompletableFuture<MinecraftBot.Result> f = new CompletableFuture<>();
-                boolean started = onMain(() -> auto.runVisit(f::complete));
+                // answer as soon as the bot is in the game (or has failed): there is no need to wait for it to leave again
+                CompletableFuture<Map<String, Object>> first = new CompletableFuture<>();
+                boolean started = onMain(() -> auto.runVisit(
+                        r -> first.complete(describe(r, false)),
+                        r -> first.complete(describe(r, true))));
                 if (!started) { send(ex, 409, Map.of("error", "the bot is already on its way")); return; }
                 try {
-                    MinecraftBot.Result r = f.get(40, TimeUnit.SECONDS);
-                    Map<String, Object> out = new LinkedHashMap<>();
-                    out.put("ok", r.ok());
-                    out.put("stage", r.stage);
-                    out.put("reply", r.reply);
-                    out.put("bot", r.botName);
-                    out.put("protocol", r.protocol);
-                    out.put("ms", r.millis);
-                    out.put("error", r.error);
-                    send(ex, 200, out);
+                    send(ex, 200, first.get(40, TimeUnit.SECONDS));
                 } catch (java.util.concurrent.TimeoutException te) {
-                    send(ex, 202, Map.of("ok", true, "note", "the bot is still running"));
+                    send(ex, 202, Map.of("ok", true, "note", "the bot is still connecting"));
                 }
             }
             default -> send(ex, 404, Map.of("error", "unknown automation endpoint"));
         }
+    }
+
+    private static Map<String, Object> describe(MinecraftBot.Result r, boolean joined) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", r.ok());
+        out.put("joined", joined);
+        out.put("stage", r.stage);
+        out.put("reply", r.reply);
+        out.put("bot", r.botName);
+        out.put("protocol", r.protocol);
+        out.put("ms", r.millis);
+        out.put("error", r.error);
+        out.put("trail", r.trail);
+        return out;
     }
 
     private static String cut(String s, int max) { return s.length() > max ? s.substring(0, max) : s; }

@@ -66,13 +66,20 @@ public final class MinecraftBot {
 
     /** Visits {@code host:port} as {@code botName}. Never throws: everything ends up in the Result. */
     public static Result visit(String host, int port, String botName, int stayMillis, int fallbackProtocol) {
+        return visit(host, port, botName, stayMillis, fallbackProtocol, null);
+    }
+
+    /** Same, and {@code onJoined} is called the moment the bot is in the game (before the stay is over). */
+    public static Result visit(String host, int port, String botName, int stayMillis, int fallbackProtocol, java.util.function.Consumer<Result> onJoined) {
         // like the real game: a domain with a _minecraft._tcp SRV record is a redirect to another host and port
         if ((port <= 0 || port == 25565) && host != null && !host.matches("[0-9.:]+") && !host.equalsIgnoreCase("localhost")) {
             String[] t = srv(host);
             if (t != null) { host = t[0]; port = Integer.parseInt(t[1]); }
         }
         if (port <= 0) port = 25565;
-        return new MinecraftBot(host, port, botName, stayMillis, fallbackProtocol).run();
+        MinecraftBot b = new MinecraftBot(host, port, botName, stayMillis, fallbackProtocol);
+        b.onJoined = onJoined;
+        return b.run();
     }
 
     /** SRV lookup for "_minecraft._tcp.<host>" with the JDK's own DNS client. Returns {target, port} or null. */
@@ -99,6 +106,8 @@ public final class MinecraftBot {
     // ------------------------------------------------------------------ session
 
     private boolean compression;
+    private java.util.function.Consumer<Result> onJoined;
+    private boolean joinedFired;
     private boolean inPlain;      // the last frame the server sent was plain although it announced compression (seen on some hosts); we answer in the same framing
     private int threshold = -1;
 
@@ -154,7 +163,7 @@ public final class MinecraftBot {
                                 configuration = true;
                                 r.stage = "configuration";
                             } else {
-                                r.stage = "play";
+                                r.stage = "play"; fireJoined(r);
                             }
                         }
                         default -> { }
@@ -169,7 +178,7 @@ public final class MinecraftBot {
                         case 0x03 -> {                  // Finish Configuration
                             send(out, packet(0x03, new byte[0]));
                             configuration = false;
-                            r.stage = "play";
+                            r.stage = "play"; fireJoined(r);
                         }
                         case 0x04 -> {                  // Keep Alive (configuration): echo the id back
                             long id = d.readLong();
@@ -204,6 +213,10 @@ public final class MinecraftBot {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private void fireJoined(Result r) {
+        if (onJoined != null && !joinedFired) { joinedFired = true; try { onJoined.accept(r); } catch (Throwable ignored) { } }
     }
 
     private static void trail(Result r, String what) {
