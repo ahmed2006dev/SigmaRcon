@@ -145,7 +145,7 @@ public final class MinecraftBot {
                             return finish(r, t0);
                         }
                         case 0x01 -> r.stage = "encryption";     // online-mode server: the connection counts, we cannot go further
-                        case 0x03 -> { compression = true; threshold = readVarInt(d); }
+                        case 0x03 -> { threshold = readVarInt(d); compression = threshold >= 0; }   // a negative threshold means "no compression"
                         case 0x02 -> {                  // Login Success
                             if (protocol >= 764) {
                                 send(out, packet(0x03, new byte[0]));   // Login Acknowledged
