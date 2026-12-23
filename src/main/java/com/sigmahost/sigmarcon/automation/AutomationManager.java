@@ -199,9 +199,9 @@ public final class AutomationManager implements Listener {
             lastVisit = System.currentTimeMillis();
             lastActivity = lastVisit;                       // restart the countdown
             consecutiveVisits++;
-            lastVisitText = r.ok() ? ("ok · reached " + r.stage + (r.reply.isEmpty() ? "" : " · " + r.reply))
+            lastVisitText = r.ok() ? ("ok · reached " + r.stage + (r.reply.isEmpty() ? "" : " · " + r.reply) + (r.stage.equals("play") || r.trail.isEmpty() ? "" : " · saw: " + r.trail))
                     : ("failed · " + (r.error.isEmpty() ? r.stage : r.error));
-            if (stats != null) stats.visit(r.ok(), r.stage, r.ok() ? r.reply : (r.error.isEmpty() ? r.reply : r.error), r.millis, name);
+            if (stats != null) stats.visit(r.ok(), r.stage, r.ok() ? (r.reply.isEmpty() && !r.stage.equals("play") ? "saw: " + r.trail : r.reply) : (r.error.isEmpty() ? r.reply : r.error), r.millis, name);
             plugin.getLogger().info("Keep-awake bot visited " + h + ":" + p + " as " + name + " — " + lastVisitText);
             botRunning.set(false);
             if (done != null) done.accept(r);

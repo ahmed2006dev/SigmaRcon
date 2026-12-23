@@ -35,6 +35,7 @@ public final class MinecraftBot {
         public int protocol;
         public long millis;
         public String error = "";
+        public String trail = "";       // what we saw, e.g. "L02 C0e C03 P2b ... end:closed" (L login, C configuration, P play, hex packet ids)
 
         public boolean ok() { return connected && error.isEmpty(); }
     }
@@ -132,7 +133,8 @@ public final class MinecraftBot {
                 } catch (java.net.SocketTimeoutException quiet) {
                     continue;                           // nothing to read right now: just keep the connection open
                 }
-                if (f == null) break;                   // the server closed the connection
+                if (f == null) { trail(r, "end:closed"); break; }   // the server closed the connection
+                trail(r, (configuration ? "C" : r.stage.equals("play") ? "P" : "L") + Integer.toHexString(f.id));
                 if (f.data == null) continue;           // a big play packet we do not need to look into
                 DataInputStream d = new DataInputStream(new ByteArrayInputStream(f.data));
                 if (!configuration && !r.stage.equals("play")) {
@@ -183,6 +185,7 @@ public final class MinecraftBot {
             }
         } catch (IOException e) {
             if (!r.connected) r.error = "could not connect to " + host + ":" + port + " \u2014 " + e.getMessage();
+            if (r.connected) trail(r, "end:" + (e.getMessage() == null ? "io" : e.getMessage().replace(' ', '_')));
             // a reset after we were connected is just the server dropping the bot
         }
         return finish(r, t0);
@@ -199,6 +202,10 @@ public final class MinecraftBot {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private static void trail(Result r, String what) {
+        if (r.trail.length() < 300) r.trail += (r.trail.isEmpty() ? "" : " ") + what;
     }
 
     private static Result finish(Result r, long t0) {
