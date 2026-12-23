@@ -65,7 +65,34 @@ public final class MinecraftBot {
 
     /** Visits {@code host:port} as {@code botName}. Never throws: everything ends up in the Result. */
     public static Result visit(String host, int port, String botName, int stayMillis, int fallbackProtocol) {
+        // like the real game: a domain with a _minecraft._tcp SRV record is a redirect to another host and port
+        if ((port <= 0 || port == 25565) && host != null && !host.matches("[0-9.:]+") && !host.equalsIgnoreCase("localhost")) {
+            String[] t = srv(host);
+            if (t != null) { host = t[0]; port = Integer.parseInt(t[1]); }
+        }
+        if (port <= 0) port = 25565;
         return new MinecraftBot(host, port, botName, stayMillis, fallbackProtocol).run();
+    }
+
+    /** SRV lookup for "_minecraft._tcp.<host>" with the JDK's own DNS client. Returns {target, port} or null. */
+    static String[] srv(String host) {
+        try {
+            java.util.Hashtable<String, String> env = new java.util.Hashtable<>();
+            env.put("java.naming.factory.initial", "com.sun.jndi.dns.DnsContextFactory");
+            env.put("com.sun.jndi.dns.timeout.initial", "2000");
+            env.put("com.sun.jndi.dns.timeout.retries", "1");
+            javax.naming.directory.DirContext ctx = new javax.naming.directory.InitialDirContext(env);
+            javax.naming.directory.Attributes a = ctx.getAttributes("_minecraft._tcp." + host, new String[]{"SRV"});
+            javax.naming.directory.Attribute at = a.get("SRV");
+            if (at == null || at.size() == 0) return null;
+            // "priority weight port target."
+            String[] f = String.valueOf(at.get(0)).trim().split("\\s+");
+            if (f.length < 4) return null;
+            String target = f[3].endsWith(".") ? f[3].substring(0, f[3].length() - 1) : f[3];
+            return new String[]{target, f[2]};
+        } catch (Throwable e) {
+            return null;                                  // no SRV record (or no DNS access): use the host as typed
+        }
     }
 
     // ------------------------------------------------------------------ session
@@ -151,7 +178,7 @@ public final class MinecraftBot {
                 }
             }
         } catch (IOException e) {
-            if (!r.connected) r.error = "could not connect: " + e.getMessage();
+            if (!r.connected) r.error = "could not connect to " + host + ":" + port + " \u2014 " + e.getMessage();
             // a reset after we were connected is just the server dropping the bot
         }
         return finish(r, t0);
