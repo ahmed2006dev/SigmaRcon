@@ -1,5 +1,5 @@
 name: SigmaRCON
-version: '1.3.0'
+version: '1.4.0'
 main: com.sigmahost.sigmarcon.SigmaRCON
 api-version: '1.21'
 author: sigma-host

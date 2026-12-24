@@ -59,6 +59,14 @@ public final class AutomationManager implements Listener {
     private long lastSaveAt;
     private boolean dirty;
 
+    // the long stay ("stay" mode): the handle ends it at once, the rest is for the status report
+    private volatile MinecraftBot.Handle holdHandle;
+    private volatile long holdSince;
+    private volatile boolean holdInGame;
+    private volatile String holdStopReason = "";
+    private volatile long holdBlockedUntil;          // after a failed or flapping stay the bot waits (1, 2, 4 ... 15 min) before trying again
+    private int holdFails;
+
     private boolean frozen;
     private com.sigmahost.sigmarcon.stats.StatsManager stats;
 
@@ -94,6 +102,7 @@ public final class AutomationManager implements Listener {
     }
 
     public void stop() {
+        stopHold("the plugin is stopping");
         if (ticker != null) ticker.cancel();
         if (scheduleTicker != null) scheduleTicker.cancel();
         saveSchedules();
@@ -137,6 +146,7 @@ public final class AutomationManager implements Listener {
     @EventHandler
     public void onJoin(PlayerJoinEvent e) {
         if (botNames.contains(e.getPlayer().getName())) { runBotActions(e.getPlayer()); return; }
+        stopHold("a player joined");                      // a staying bot leaves the moment someone real arrives
         lastActivity = System.currentTimeMillis();       // a real player resets the keep-awake timer
         consecutiveVisits = 0;
         Bukkit.getScheduler().runTask(plugin, this::tickSlow);
@@ -163,24 +173,40 @@ public final class AutomationManager implements Listener {
 
     // ------------------------------------------------------------------ keep-awake bot
 
-    private void keepAwakeTick() {
-        if (!keepEnabled() || botRunning.get()) return;
-        if (realPlayers() > 0) return;
+    /** Which mode applies right now (the time windows first, then the default mode). */
+    private BotPlan.Eff plan() {
         ConfigurationSection k = cfg("keepalive");
-        long minutes = Math.max(1, k.getLong("minutes-after-last-activity", 8));
+        long visitMin = Math.max(1, k.getLong("minutes-after-last-activity", 8));
+        long stayMin = Math.max(1, k.getLong("stay-minutes-after-last-activity", 1));
+        return BotPlan.effective(k.getMapList("windows"), k.getString("mode", "visit"), visitMin, stayMin, java.time.ZonedDateTime.now(zone()));
+    }
+
+    private void keepAwakeTick() {
+        if (!keepEnabled()) { stopHold("keep-awake was turned off"); return; }
+        BotPlan.Eff eff = plan();
+        if (holdHandle != null) {                                   // the bot is staying right now
+            if (realPlayers() > 0) stopHold("a player joined");
+            else if (!eff.mode().equals("stay")) stopHold("the stay window ended");
+            return;
+        }
+        if (botRunning.get()) return;
+        if (realPlayers() > 0 || eff.mode().equals("off")) return;
+        ConfigurationSection k = cfg("keepalive");
         long now = System.currentTimeMillis();
-        if (now - lastActivity < minutes * 60_000L) return;
+        if (now - lastActivity < eff.minutes() * 60_000L) return;
+        if (eff.mode().equals("stay")) {
+            if (now >= holdBlockedUntil) runHold();
+            return;
+        }
         int max = k.getInt("max-visits-in-a-row", 0);
         if (max > 0 && consecutiveVisits >= max) return;
         runVisit(null);
     }
 
-    /** Sends the bot now. {@code done} (may be null) receives the result on the async thread. */
-    public boolean runVisit(java.util.function.Consumer<MinecraftBot.Result> done) { return runVisit(done, null); }
+    private record Target(String host, int port) { }
 
-    /** {@code joined} fires as soon as the bot is inside the game; {@code done} when it has left again. */
-    public boolean runVisit(java.util.function.Consumer<MinecraftBot.Result> done, java.util.function.Consumer<MinecraftBot.Result> joined) {
-        if (!botRunning.compareAndSet(false, true)) return false;
+    /** Where the bot connects: the configured public address, or this machine. */
+    private Target resolveTarget() {
         ConfigurationSection k = cfg("keepalive");
         String host = k.getString("host", "").trim();
         int port = k.getInt("port", 0);
@@ -192,8 +218,63 @@ public final class AutomationManager implements Listener {
         boolean local = host.equals("127.0.0.1") || host.equalsIgnoreCase("localhost") || host.equals(Bukkit.getIp());
         // a public address is reached from outside, so the server's internal port is wrong there: 0 = default / SRV
         if (port <= 0) port = local ? (Bukkit.getPort() > 0 ? Bukkit.getPort() : 25565) : 0;
-        final String h = host;
-        final int p = port;
+        return new Target(host, port);
+    }
+
+    /** Ends a long stay right now (the bot's socket is closed, so it leaves the game immediately). */
+    public void stopHold(String why) {
+        MinecraftBot.Handle h = holdHandle;
+        if (h != null && !h.isStopped()) { holdStopReason = why; h.stop(); }
+    }
+
+    /** Sends the bot in to STAY until a real player joins (or the safety limit / the stay window ends). */
+    private boolean runHold() {
+        if (!botRunning.compareAndSet(false, true)) return false;
+        final Target t = resolveTarget();
+        final String name = botName();
+        botNames.add(name);
+        final long maxMs = Math.max(1, cfg("keepalive").getLong("hold-max-minutes", 360)) * 60_000L;
+        final MinecraftBot.Handle handle = new MinecraftBot.Handle();
+        holdHandle = handle;                                         // set before the async task so stopHold() works while it is still connecting
+        holdSince = System.currentTimeMillis();
+        holdInGame = false;
+        holdStopReason = "";
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            MinecraftBot.Result r = MinecraftBot.hold(t.host(), t.port(), name, maxMs, 0, x -> holdInGame = true, handle);
+            long end = System.currentTimeMillis();
+            String why = r.stopped ? holdStopReason
+                    : !r.ok() ? (r.error.isEmpty() ? "failed" : r.error)
+                    : r.millis >= maxMs - 3000 ? "the safety time limit was reached"
+                    : "the server closed the connection" + (r.reply.isEmpty() ? "" : " (" + r.reply + ")");
+            boolean good = r.stopped || (r.ok() && r.millis >= 60_000);   // dropped within a minute = something is wrong: back off
+            if (good) { holdFails = 0; holdBlockedUntil = 0; }
+            else { holdFails = Math.min(holdFails + 1, 6); holdBlockedUntil = end + Math.min(15, 1L << holdFails) * 60_000L; }
+            long mins = Math.max(0, r.millis / 60_000L);
+            lastVisit = end;
+            lastActivity = end;                                      // the host saw a player until now: count the quiet time from here
+            boolean connected = r.connected && r.error.isEmpty();
+            lastVisitText = connected
+                    ? "stayed " + (r.millis >= 60_000 ? mins + " min" : (r.millis / 1000) + " s") + " \u00b7 left because " + why
+                    : "failed \u00b7 " + why;
+            if (stats != null) stats.visit(connected, r.stage, "stayed " + (r.millis / 1000) + " s \u00b7 " + why, r.millis, name);
+            plugin.getLogger().info("Keep-awake bot (stay) at " + t.host() + ":" + t.port() + " as " + name + " \u2014 " + lastVisitText);
+            holdHandle = null;
+            holdInGame = false;
+            botRunning.set(false);
+        });
+        return true;
+    }
+
+    /** Sends the bot now. {@code done} (may be null) receives the result on the async thread. */
+    public boolean runVisit(java.util.function.Consumer<MinecraftBot.Result> done) { return runVisit(done, null); }
+
+    /** {@code joined} fires as soon as the bot is inside the game; {@code done} when it has left again. */
+    public boolean runVisit(java.util.function.Consumer<MinecraftBot.Result> done, java.util.function.Consumer<MinecraftBot.Result> joined) {
+        if (!botRunning.compareAndSet(false, true)) return false;
+        ConfigurationSection k = cfg("keepalive");
+        final Target target = resolveTarget();
+        final String h = target.host();
+        final int p = target.port();
         final int stay = Math.max(1, k.getInt("stay-seconds", 8)) * 1000;
         final String name = botName();
         botNames.add(name);                              // stays registered: the bot is never a "real" player
@@ -504,6 +585,34 @@ public final class AutomationManager implements Listener {
         return null;
     }
 
+    /**
+     * The bot's modes and timetable; null values are left alone. {@code windows} replaces the whole list.
+     * Returns an error text or null.
+     */
+    public String configurePlan(String mode, Integer stayMinutes, Integer holdMaxMinutes, List<?> windows) {
+        ConfigurationSection k = cfg("keepalive");
+        String m = null;
+        if (mode != null) { m = BotPlan.mode(mode); if (m == null) return "mode must be visit, stay or off"; }
+        if (stayMinutes != null && (stayMinutes < 1 || stayMinutes > 1440)) return "stay minutes must be 1-1440";
+        if (holdMaxMinutes != null && (holdMaxMinutes < 1 || holdMaxMinutes > 1440)) return "the stay limit must be 1-1440 minutes";
+        List<Map<String, Object>> clean = null;
+        if (windows != null) {
+            String[] err = new String[1];
+            clean = BotPlan.clean(windows, err);
+            if (clean == null) return err[0];
+        }
+        if (m != null) k.set("mode", m);
+        if (stayMinutes != null) k.set("stay-minutes-after-last-activity", stayMinutes);
+        if (holdMaxMinutes != null) k.set("hold-max-minutes", holdMaxMinutes);
+        if (clean != null) k.set("windows", clean);
+        saveCfg();
+        holdBlockedUntil = 0;                                    // a new plan deserves a fresh try
+        Bukkit.getScheduler().runTask(plugin, this::tickSlow);
+        return null;
+    }
+
+    public boolean isHolding() { return holdHandle != null; }
+
     public void configureFreeze(Boolean enabled, Boolean weather, List<String> worlds) {
         ConfigurationSection f = cfg("freeze-time");
         if (weather != null) f.set("freeze-weather", weather);
@@ -537,10 +646,32 @@ public final class AutomationManager implements Listener {
         am.put("breakZ", bb == null ? 0 : bb.getInt("z"));
         ka.put("actions", am);
         ka.put("maxInRow", k.getInt("max-visits-in-a-row", 0));
+        BotPlan.Eff eff = plan();
+        ka.put("mode", BotPlan.mode(k.getString("mode", "visit")) == null ? "visit" : BotPlan.mode(k.getString("mode", "visit")));
+        ka.put("stayMinutes", Math.max(1, k.getLong("stay-minutes-after-last-activity", 1)));
+        ka.put("holdMax", Math.max(1, k.getLong("hold-max-minutes", 360)));
+        List<Object> wl = new ArrayList<>();
+        for (Map<?, ?> w : k.getMapList("windows")) {
+            Map<String, Object> o = new LinkedHashMap<>();
+            for (String key : new String[]{"days", "from", "to", "mode", "minutes"}) o.put(key, w.get(key));
+            wl.add(o);
+        }
+        ka.put("windows", wl);
+        Map<String, Object> ef = new LinkedHashMap<>();
+        ef.put("mode", eff.mode());
+        ef.put("minutes", eff.minutes());
+        ef.put("window", eff.window());                          // index into "windows", -1 = the default mode applies
+        ka.put("effective", ef);
+        boolean holding = holdHandle != null;
+        ka.put("holding", holding);
+        ka.put("inGame", holding && holdInGame);
+        ka.put("holdingSince", holding ? holdSince : 0);
+        ka.put("holdBlockedSeconds", Math.max(0, (holdBlockedUntil - now) / 1000));
         ka.put("running", botRunning.get());
         ka.put("lastVisit", lastVisit);
         ka.put("lastResult", lastVisitText);
-        long left = keepEnabled() && realPlayers() == 0 ? Math.max(0, (lastActivity + minutes * 60_000L - now) / 1000) : -1;
+        long left = keepEnabled() && realPlayers() == 0 && !eff.mode().equals("off") && !holding
+                ? Math.max(0, Math.max(lastActivity + eff.minutes() * 60_000L, eff.mode().equals("stay") ? holdBlockedUntil : 0) - now) / 1000 : -1;
         ka.put("nextInSeconds", left);
         ConfigurationSection f = cfg("freeze-time");
         Map<String, Object> fr = new LinkedHashMap<>();

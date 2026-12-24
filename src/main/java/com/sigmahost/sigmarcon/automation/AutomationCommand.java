@@ -32,7 +32,7 @@ public final class AutomationCommand implements CommandExecutor, TabCompleter {
     }
 
     private void help(CommandSender w) {
-        w.sendMessage("§6/sigma keepalive §7on|off|now|status|set <minutes>|address <host[:port]>");
+        w.sendMessage("§6/sigma keepalive §7on|off|now|status|set <minutes>|address <host[:port]>|mode <visit|stay|off>");
         w.sendMessage("§6/sigma freeze §7on|off|status");
         w.sendMessage("§6/sigma schedule §7list | add every <10s|5m|1h> <command> | add daily <HH:mm> <command>");
         w.sendMessage("§6/sigma schedule §7run|remove|enable|disable <id>");
@@ -53,6 +53,11 @@ public final class AutomationCommand implements CommandExecutor, TabCompleter {
                     String e = auto.configureKeepAwake(null, null, null, Integer.parseInt(a[2]), null, null, null);
                     w.sendMessage(e == null ? "§aThe bot will join after " + a[2] + " min without players." : "§c" + e);
                 } catch (NumberFormatException ex) { w.sendMessage("§cMinutes must be a number."); }
+            }
+            case "mode" -> {
+                if (a.length < 3) { w.sendMessage("§c/sigma keepalive mode <visit|stay|off>  §7(time windows are edited in the dashboard or automation.yml)"); return; }
+                String e = auto.configurePlan(a[2], null, null, null);
+                w.sendMessage(e == null ? "§aDefault mode: " + a[2].toLowerCase(Locale.ROOT) + " §7(visit = short visits, stay = stays until a player joins, off = nothing)" : "§c" + e);
             }
             case "address" -> {
                 if (a.length < 3) { w.sendMessage("§c/sigma keepalive address <host[:port]>"); return; }
@@ -75,7 +80,10 @@ public final class AutomationCommand implements CommandExecutor, TabCompleter {
                 Map<String, Object> st = (Map<String, Object>) auto.status().get("keepalive");
                 w.sendMessage("§6Keep-awake: §f" + (Boolean.TRUE.equals(st.get("enabled")) ? "ON" : "OFF")
                         + " §7addr=" + st.get("host") + ":" + st.get("port") + " after=" + st.get("minutes") + "min stay=" + st.get("stay") + "s");
-                w.sendMessage("§7next visit in: " + st.get("nextInSeconds") + "s, last: " + st.get("lastResult"));
+                Map<String, Object> ef = (Map<String, Object>) st.get("effective");
+                w.sendMessage("§7now: §f" + ef.get("mode") + " §7(" + (Integer.valueOf(-1).equals(ef.get("window")) ? "default" : "time window " + (((Number) ef.get("window")).intValue() + 1))
+                        + ")" + (Boolean.TRUE.equals(st.get("holding")) ? " §a· the bot is staying in the game" : ""));
+                w.sendMessage("§7next: " + st.get("nextInSeconds") + "s, last: " + st.get("lastResult"));
             }
         }
     }
@@ -140,11 +148,13 @@ public final class AutomationCommand implements CommandExecutor, TabCompleter {
         if (a.length == 1) out.addAll(List.of("keepalive", "freeze", "schedule"));
         else if (a.length == 2) {
             switch (a[0].toLowerCase(Locale.ROOT)) {
-                case "keepalive" -> out.addAll(List.of("on", "off", "now", "status", "set", "address"));
+                case "keepalive" -> out.addAll(List.of("on", "off", "now", "status", "set", "address", "mode"));
                 case "freeze" -> out.addAll(List.of("on", "off", "status"));
                 case "schedule" -> out.addAll(List.of("list", "add", "run", "remove", "enable", "disable"));
                 default -> { }
             }
+        } else if (a.length == 3 && a[0].equalsIgnoreCase("keepalive") && a[1].equalsIgnoreCase("mode")) {
+            out.addAll(List.of("visit", "stay", "off"));
         } else if (a.length == 3 && a[0].equalsIgnoreCase("schedule")) {
             if (a[1].equalsIgnoreCase("add")) out.addAll(List.of("every", "daily"));
             else for (Schedule x : auto.schedules()) out.add(x.id);

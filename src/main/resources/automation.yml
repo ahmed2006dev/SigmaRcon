@@ -18,6 +18,27 @@ keepalive:
   bot-name: "Sigma_Bot"             # the bot's player name (3-16 letters/digits/_). Whitelist it if you use a whitelist.
   max-visits-in-a-row: 0            # 0 = keep going; N = stop after N visits with nobody joining
 
+  # --- WHEN and HOW the bot is there -------------------------------------------------------
+  # mode (what applies outside every time window below):
+  #   visit = the short visit described above (after minutes-after-last-activity, stays stay-seconds)
+  #   stay  = the bot comes in after stay-minutes-after-last-activity quiet minutes and STAYS until a real
+  #           player joins, then it leaves at once. It comes back the same number of quiet minutes after
+  #           the last player has left.
+  #   off   = the bot does nothing
+  # NOTE: a bot that stays keeps the host seeing a player all the time, so the server never sleeps and the
+  # chunks around the bot stay loaded. Some free hosts forbid that: check yours.
+  mode: visit
+  stay-minutes-after-last-activity: 1
+  hold-max-minutes: 360             # safety: one stay never lasts longer than this (the bot then rejoins after the quiet time)
+
+  # Time windows (server time zone above). The FIRST window that matches wins; outside all of them `mode` applies.
+  # days: mon..sun (empty or missing = every day). from/to: HH:MM, 24 h. to earlier than from = past midnight
+  # (the days are the days it STARTS on). from == to = the whole day. minutes: optional, 0 = the normal number.
+  # Example: stay overnight, short visits the rest of the day:
+  #   windows:
+  #     - {days: [mon, tue, wed, thu, fri, sat, sun], from: "00:00", to: "08:00", mode: stay, minutes: 0}
+  windows: []
+
 # What the bot does a moment after it joins, before it leaves (done by the plugin on the bot's player).
 #   keepalive.actions.say: "hello"                  -> the bot says it in chat
 #   keepalive.actions.commands: ["say %bot% passed by"]   -> console commands (%bot% = the bot's name)

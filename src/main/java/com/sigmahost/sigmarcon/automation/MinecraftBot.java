@@ -35,9 +35,42 @@ public final class MinecraftBot {
         public int protocol;
         public long millis;
         public String error = "";
+        public boolean stopped;         // the caller asked the bot to leave (Handle.stop()) and it did
         public String trail = "";       // what we saw, e.g. "L02 C0e C03 P2b ... end:closed" (L login, C configuration, P play, hex packet ids)
 
         public boolean ok() { return connected && error.isEmpty(); }
+    }
+
+    /** Lets another thread make a long stay end right now: the socket is closed, so the bot leaves the game at once. */
+    public static final class Handle {
+        private volatile boolean stopped;
+        private volatile Socket socket;
+        public void stop() {
+            stopped = true;
+            Socket s = socket;
+            if (s != null) { try { s.close(); } catch (IOException ignored) { } }
+        }
+        public boolean isStopped() { return stopped; }
+    }
+
+    /**
+     * Keep Alive packet ids per protocol number: {clientbound, serverbound}. The server sends one about every
+     * 15 s and kicks a client that does not answer within 30 s, so a stay longer than ~20 s needs the answer.
+     * Ids change with almost every release; this table comes from the minecraft-data project (1.20.2 to 26.1).
+     * Returns null for a protocol we have no ids for: the caller must not attempt a long stay then.
+     */
+    public static int[] keepAliveIds(int protocol) {
+        return switch (protocol) {
+            case 764 -> new int[]{0x24, 0x14};                 // 1.20.2
+            case 765 -> new int[]{0x24, 0x15};                 // 1.20.3 - 1.20.4
+            case 766, 767 -> new int[]{0x26, 0x18};            // 1.20.5 - 1.21.1
+            case 768, 769 -> new int[]{0x27, 0x1a};            // 1.21.2 - 1.21.4
+            case 770 -> new int[]{0x26, 0x1a};                 // 1.21.5
+            case 771, 772 -> new int[]{0x26, 0x1b};            // 1.21.6 - 1.21.8
+            case 773, 774 -> new int[]{0x2b, 0x1b};            // 1.21.9 - 1.21.11
+            case 775 -> new int[]{0x2c, 0x1c};                 // 26.1
+            default -> null;
+        };
     }
 
     private static final SecureRandom RNG = new SecureRandom();
@@ -48,12 +81,18 @@ public final class MinecraftBot {
     private final String botName;
     private final int stayMillis;
     private final int fallbackProtocol;
+    private final boolean hold;          // a long stay: answers Keep Alive and stays until Handle.stop() or maxHoldMillis
+    private final long holdMillis;
+    private Handle handle;
 
-    private MinecraftBot(String host, int port, String botName, int stayMillis, int fallbackProtocol) {
+    private MinecraftBot(String host, int port, String botName, int stayMillis, int fallbackProtocol, boolean hold, long holdMillis) {
         this.host = host;
         this.port = port;
         this.botName = botName;
-        this.stayMillis = Math.max(1000, Math.min(stayMillis, 20_000));   // keep-alives start at ~15 s: never stay longer
+        this.hold = hold;
+        this.holdMillis = Math.max(1000, holdMillis);
+        // a visit never outlasts the first Keep Alive window; a hold is bounded by holdMillis instead
+        this.stayMillis = hold ? (int) Math.min(Integer.MAX_VALUE, this.holdMillis) : Math.max(1000, Math.min(stayMillis, 20_000));
         this.fallbackProtocol = fallbackProtocol;
     }
 
@@ -77,8 +116,26 @@ public final class MinecraftBot {
             if (t != null) { host = t[0]; port = Integer.parseInt(t[1]); }
         }
         if (port <= 0) port = 25565;
-        MinecraftBot b = new MinecraftBot(host, port, botName, stayMillis, fallbackProtocol);
+        MinecraftBot b = new MinecraftBot(host, port, botName, stayMillis, fallbackProtocol, false, 0);
         b.onJoined = onJoined;
+        return b.run();
+    }
+
+    /**
+     * Joins and STAYS: answers Keep Alive, and leaves only when {@code handle.stop()} is called, the server drops
+     * the bot, or {@code maxMillis} has passed. {@code onJoined} fires as soon as the bot is in the game.
+     * Never throws. For a protocol without known Keep Alive ids it does not even connect (Result.error says why).
+     */
+    public static Result hold(String host, int port, String botName, long maxMillis, int fallbackProtocol,
+                              java.util.function.Consumer<Result> onJoined, Handle handle) {
+        if ((port <= 0 || port == 25565) && host != null && !host.matches("[0-9.:]+") && !host.equalsIgnoreCase("localhost")) {
+            String[] t = srv(host);
+            if (t != null) { host = t[0]; port = Integer.parseInt(t[1]); }
+        }
+        if (port <= 0) port = 25565;
+        MinecraftBot b = new MinecraftBot(host, port, botName, 0, fallbackProtocol, true, maxMillis);
+        b.onJoined = onJoined;
+        b.handle = handle;
         return b.run();
     }
 
@@ -123,7 +180,17 @@ public final class MinecraftBot {
         }
         r.protocol = protocol;
         r.botName = botName;
+        final int[] ka = keepAliveIds(protocol);
+        if (hold && ka == null) {
+            r.error = "stay mode does not know this Minecraft version yet (protocol " + protocol + ") - use visit mode";
+            return finish(r, t0);
+        }
+        if (handle != null && handle.stopped) { r.stopped = true; return finish(r, t0); }
         try (Socket s = open()) {
+            if (handle != null) {
+                handle.socket = s;
+                if (handle.stopped) { r.stopped = true; return finish(r, t0); }   // stop() raced with connecting
+            }
             r.connected = true;
             InputStream in = s.getInputStream();
             OutputStream out = s.getOutputStream();
@@ -136,7 +203,7 @@ public final class MinecraftBot {
             s.setSoTimeout(3000);
             long deadline = System.currentTimeMillis() + stayMillis;
             boolean configuration = false;
-            while (System.currentTimeMillis() < deadline) {
+            while (System.currentTimeMillis() < deadline && !(handle != null && handle.stopped)) {
                 s.setSoTimeout((int) Math.max(300, Math.min(3000, deadline - System.currentTimeMillis())));
                 Frame f;
                 try {
@@ -168,7 +235,10 @@ public final class MinecraftBot {
                         }
                         default -> { }
                     }
-                } else if (configuration) {
+                } else if (!configuration) {
+                    // in the game: the only thing we must answer is Keep Alive (8 bytes: one long), else the server kicks us after 30 s
+                    if (ka != null && f.id == ka[0] && f.data.length == 8) send(out, packet(ka[1], f.data));
+                } else {
                     switch (f.id) {
                         case 0x02 -> {                  // Disconnect (configuration)
                             r.stage = "kicked";
@@ -195,10 +265,15 @@ public final class MinecraftBot {
                 }
             }
         } catch (IOException e) {
-            if (!r.connected) r.error = "could not connect to " + host + ":" + port + " \u2014 " + e.getMessage();
-            if (r.connected) trail(r, "end:" + (e.getMessage() == null ? "io" : e.getMessage().replace(' ', '_')));
-            // a reset after we were connected is just the server dropping the bot
+            if (handle != null && handle.stopped) {
+                trail(r, "end:stopped");                  // we closed the socket ourselves
+            } else {
+                if (!r.connected) r.error = "could not connect to " + host + ":" + port + " \u2014 " + e.getMessage();
+                if (r.connected) trail(r, "end:" + (e.getMessage() == null ? "io" : e.getMessage().replace(' ', '_')));
+                // a reset after we were connected is just the server dropping the bot
+            }
         }
+        if (handle != null && handle.stopped) r.stopped = true;
         return finish(r, t0);
     }
 

@@ -31,6 +31,12 @@ import java.util.function.Supplier;
  *   POST   /api/automation/schedules/run?id=        run a job now
  *   POST   /api/automation/schedules/enable?id=&value=true|false
  *   POST   /api/automation/keepalive/test           send the bot right now and report what happened
+ *
+ * keepalive config fields: enabled, host, port, minutes, stay, name, maxInRow, actions{...} and the timetable:
+ *   mode "visit"|"stay"|"off"      what applies outside every time window
+ *   stayMinutes                    quiet minutes before a staying bot comes in (default 1)
+ *   holdMax                        safety limit of one stay, in minutes (default 360)
+ *   windows [{days:["mon",..],from:"00:00",to:"08:00",mode:"stay",minutes:0}]   replaces the whole list
  */
 public final class AutomationHandler implements HttpHandler {
 
@@ -84,6 +90,13 @@ public final class AutomationHandler implements HttpHandler {
                                 k.containsKey("stay") ? (int) JsonParse.lng(k, "stay", 8) : null,
                                 k.containsKey("name") ? JsonParse.str(k, "name", "Sigma_Bot") : (k.containsKey("prefix") ? JsonParse.str(k, "prefix", "Sigma_Bot") : null),
                                 k.containsKey("maxInRow") ? (int) JsonParse.lng(k, "maxInRow", 0) : null);
+                    }
+                    if (err[0] == null && k != null && (k.containsKey("mode") || k.containsKey("stayMinutes") || k.containsKey("holdMax") || k.containsKey("windows"))) {
+                        err[0] = auto.configurePlan(
+                                k.containsKey("mode") ? JsonParse.str(k, "mode", "visit") : null,
+                                k.containsKey("stayMinutes") ? (Integer) (int) JsonParse.lng(k, "stayMinutes", 1) : null,
+                                k.containsKey("holdMax") ? (Integer) (int) JsonParse.lng(k, "holdMax", 360) : null,
+                                k.get("windows") instanceof List<?> wl ? wl : null);
                     }
                     if (err[0] == null && k != null && JsonParse.map(k, "actions") != null) {
                         Map<String, Object> ac = JsonParse.map(k, "actions");
@@ -162,7 +175,7 @@ public final class AutomationHandler implements HttpHandler {
                 boolean started = onMain(() -> auto.runVisit(
                         r -> first.complete(describe(r, false)),
                         r -> first.complete(describe(r, true))));
-                if (!started) { send(ex, 409, Map.of("error", "the bot is already on its way")); return; }
+                if (!started) { send(ex, 409, Map.of("error", auto.isHolding() ? "the bot is already staying in the game" : "the bot is already on its way")); return; }
                 try {
                     send(ex, 200, first.get(40, TimeUnit.SECONDS));
                 } catch (java.util.concurrent.TimeoutException te) {

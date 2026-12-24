@@ -463,19 +463,23 @@ Config lives in `plugins/SigmaRCON/automation.yml`; jobs in `schedules.yml`.
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/automation` | Status: keep-awake bot, freeze-time, schedules, online players |
-| POST | `/api/automation/config` | `{"keepalive":{enabled,host,port,minutes,stay,prefix,maxInRow},"freeze":{enabled,weather,worlds}}` (send only what changes) |
+| POST | `/api/automation/config` | `{"keepalive":{enabled,host,port,minutes,stay,name,maxInRow,mode,stayMinutes,holdMax,windows},"freeze":{enabled,weather,worlds}}` (send only what changes) |
 | POST | `/api/automation/schedules` | Add/replace a job: `{id?,name,type:interval|daily|once|startup,every(sec),at:"HH:mm",date:"yyyy-MM-ddTHH:mm",condition:always|empty|players,commands:[..],enabled}` |
 | DELETE | `/api/automation/schedules?id=` | Delete a job |
 | POST | `/api/automation/schedules/run?id=` | Run a job now |
 | POST | `/api/automation/schedules/enable?id=&value=true|false` | Enable/disable |
 | POST | `/api/automation/keepalive/test` | Send the bot now, returns the stage it reached |
 
-In-game / console: `/sigma keepalive on|off|now|status|set <minutes>|address <host[:port]>`, `/sigma freeze on|off|status`, `/sigma schedule list|add every <5m> <cmd>|add daily <HH:mm> <cmd>|run|remove|enable|disable <id>` (permission `sigmarcon.admin`).
+In-game / console: `/sigma keepalive on|off|now|status|set <minutes>|address <host[:port]>|mode <visit|stay|off>`, `/sigma freeze on|off|status`, `/sigma schedule list|add every <5m> <cmd>|add daily <HH:mm> <cmd>|run|remove|enable|disable <id>` (permission `sigmarcon.admin`).
 
 The keep-awake bot is a real Minecraft client (handshake, login, configuration, play) that joins your public address, stays a few seconds and leaves. The timer restarts whenever a real player joins or leaves. Time/weather freezing only applies while no real player is online.
 
 ### Bot name and actions (1.3.0)
 The keep-awake bot is named `Sigma_Bot` by default (`keepalive.bot-name`; send `name` in `/api/automation/config`). It is hidden from `/api/players` and last-seen. `keepalive.actions` (`say`, `commands` with `%bot%`, `delay`, `breakEnabled/breakWorld/breakX/breakY/breakZ`) run on the bot's player a moment after it joins, before it leaves.
+
+**Modes and time windows.** `mode` is what applies outside every window: `visit` (short visit, the original behaviour), `stay` (the bot joins after `stayMinutes` quiet minutes, default 1, and STAYS until a real player joins, then leaves at once; it comes back the same number of quiet minutes after the last player left) or `off`. `holdMax` (minutes, default 360) is a safety limit for one stay. `windows` replaces the whole list: `[{"days":["mon",...],"from":"00:00","to":"08:00","mode":"stay","minutes":0}]`. The first window that matches the server's local time (`timezone` in `automation.yml`) wins; `to` earlier than `from` runs past midnight (days are the days it starts on); `from` equal to `to` is the whole day; `minutes` 0 = the normal number for that mode. At most 20 windows. `GET /api/automation` returns `keepalive.mode/stayMinutes/holdMax/windows`, `keepalive.effective` (`mode`, `minutes`, `window` = index or -1 for the default), `keepalive.holding`, `keepalive.inGame`, `keepalive.holdingSince` and `keepalive.holdBlockedSeconds` (the bot waits after a failed stay).
+
+A staying bot answers the server's Keep Alive packets, so it needs the packet ids of the server's Minecraft version (built in for 1.20.2 - 26.1). On a newer version `stay` refuses with a clear message and `visit` keeps working. A staying bot makes the host see a player at all times and keeps the chunks around it loaded: check that your host allows it.
 
 ## Activity report (plugin 1.3.0)
 
